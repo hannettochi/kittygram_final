@@ -9,6 +9,5 @@ RUN npm ci
 COPY . .
 ARG PUBLIC_URL=/kittygram
 RUN npm run build
-RUN npm install --global http-server
 
-CMD ["npx", "-y", "http-server", "-p", "8000", "/app/build"]
+CMD ["sh", "-ec", "mkdir -p /static/frontend/kittygram && cp -r /app/build/. /static/frontend/kittygram/"]

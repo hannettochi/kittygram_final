@@ -33,7 +33,6 @@ services:
 
   frontend:
     image: ${DOCKERHUB_USERNAME:?set DOCKERHUB_USERNAME}/kittygram_frontend:${KITTYGRAM_TAG:-latest}
-    command: ["sh", "-ec", "mkdir -p /static/frontend/kittygram && cp -r /app/build/. /static/frontend/kittygram/"]
     volumes:
       - static:/static
 

@@ -33,7 +33,6 @@ services:
   frontend:
     image: kittygram_frontend
     build: ./frontend/
-    command: ["sh", "-ec", "mkdir -p /static/frontend/kittygram && cp -r /app/build/. /static/frontend/kittygram/"]
     volumes:
       - static:/static
 

@@ -69,10 +69,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Start the Compose stack
+      - name: Build the images
+        timeout-minutes: 6
         run: |
           cp .env.example .env
-          docker compose up --build -d --wait --wait-timeout 180
+          docker compose --progress plain build
+      - name: Start the Compose stack
+        timeout-minutes: 5
+        run: docker compose up -d --no-build --wait --wait-timeout 180
       - name: Check the application, API and admin
         run: |
           set -euo pipefail
