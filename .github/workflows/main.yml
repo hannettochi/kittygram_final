@@ -1,0 +1,182 @@
+name: Kittygram CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kittygram-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:13
+        env:
+          POSTGRES_DB: kittygram
+          POSTGRES_USER: kittygram
+          POSTGRES_PASSWORD: kittygram-ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U kittygram -d kittygram"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+    env:
+      DB_HOST: 127.0.0.1
+      POSTGRES_DB: kittygram
+      POSTGRES_USER: kittygram
+      POSTGRES_PASSWORD: kittygram-ci
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: python -m pip install -r backend/requirements.txt ruff==0.15.0
+      - run: ruff check backend
+      - run: python -m pytest backend/cats/tests.py
+
+  frontend-tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '18'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm test -- --watchAll=false --runInBand
+        env:
+          CI: 'true'
+
+  container-smoke-test:
+    needs: [backend-tests, frontend-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Start the Compose stack
+        run: |
+          cp .env.example .env
+          docker compose up --build -d --wait --wait-timeout 180
+      - name: Check the application, API and admin
+        run: |
+          set -euo pipefail
+          origin=http://localhost:9000
+          page="$(curl --fail --silent --show-error "$origin/kittygram/")"
+          grep -q '<title>Kittygram</title>' <<< "$page"
+          script="$(grep -oE '/kittygram/static/js/[^"]+' <<< "$page")"
+          curl --fail --silent --show-error --output /dev/null "$origin$script"
+          curl --fail --silent --show-error --output /dev/null "$origin/kittygram/django-static/admin/css/base.css"
+          curl --fail --silent --show-error --location --output /dev/null "$origin/kittygram/admin/"
+          status="$(curl --silent --show-error --output response.json --write-out '%{http_code}' \
+            --data 'username=check&password=' "$origin/kittygram/api/users/")"
+          test "$status" = 400
+          jq -e '.password' response.json > /dev/null
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down --volumes
+
+  publish:
+    needs: container-smoke-test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: kittygram_backend
+            context: ./backend
+          - image: kittygram_frontend
+            context: ./frontend
+          - image: kittygram_gateway
+            context: ./nginx
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.image }}:${{ github.sha }}
+
+  deploy:
+    needs: publish
+    if: vars.DEPLOY_HOST != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Deploy published images over SSH
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+          [[ "$DOCKERHUB_USERNAME" =~ ^[a-z0-9]+$ ]]
+          [[ -n "$DEPLOY_USER" && -n "$SSH_PRIVATE_KEY" && -n "$SSH_KNOWN_HOSTS" ]]
+          credentials="$(mktemp -d)"
+          trap 'rm -rf "$credentials"' EXIT
+          chmod 700 "$credentials"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$credentials/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$credentials/known_hosts"
+          chmod 600 "$credentials/key"
+          remote="$DEPLOY_USER@$DEPLOY_HOST"
+          ssh_args=(-i "$credentials/key" -o UserKnownHostsFile="$credentials/known_hosts"
+                    -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15)
+          ssh "${ssh_args[@]}" -- "$remote" 'mkdir -p ~/kittygram'
+          ssh "${ssh_args[@]}" -- "$remote" \
+            "cat > ~/kittygram/compose-$GITHUB_SHA.yml" < docker-compose.production.yml
+          ssh "${ssh_args[@]}" -- "$remote" \
+            "cd ~/kittygram && test -r .env && mv compose-$GITHUB_SHA.yml docker-compose.production.yml && DOCKERHUB_USERNAME=$DOCKERHUB_USERNAME KITTYGRAM_TAG=$GITHUB_SHA sh -s" <<'REMOTE'
+          set -eu
+          docker compose -f docker-compose.production.yml pull
+          docker compose -f docker-compose.production.yml up -d --wait --wait-timeout 180
+          REMOTE
+
+  notify:
+    needs: [publish, deploy]
+    if: >-
+      ${{ !cancelled() && needs.publish.result == 'success' &&
+          (needs.deploy.result == 'success' || needs.deploy.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Telegram notification
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+        run: |
+          set -euo pipefail
+          [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]
+          message="Kittygram: тесты прошли, три образа опубликованы в Docker Hub."
+          if [[ "$DEPLOY_RESULT" == "success" ]]; then
+            message="$message Проект обновлён на сервере."
+          fi
+          curl --fail --silent --show-error --max-time 30 --output /dev/null \
+            --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+            --data-urlencode "text=$message $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage"
